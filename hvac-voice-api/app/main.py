@@ -36,9 +36,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+raw_origins = os.getenv(
+    "CORS_ORIGINS",
+    "https://annuva-rep.vercel.app,http://localhost:3000,http://localhost:5173",
+)
 origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+    origin.strip().rstrip("/")
+    for origin in raw_origins.split(",")
     if origin.strip()
 ]
 
