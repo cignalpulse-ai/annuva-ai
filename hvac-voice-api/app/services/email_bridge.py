@@ -9,6 +9,8 @@ import logging
 import os
 import re
 import smtplib
+import socket
+import ssl
 import threading
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -70,6 +72,54 @@ _EXCLUDED_IMG_TOKENS = (
     "-100x100",
     "-300x",
 )
+
+
+def _resolve_ipv4(host: str, port: int) -> str:
+    infos = socket.getaddrinfo(
+        host,
+        port,
+        family=socket.AF_INET,
+        type=socket.SOCK_STREAM,
+    )
+    if not infos:
+        raise OSError(f"No IPv4 address resolved for {host}:{port}")
+    return infos[0][4][0]
+
+
+class _IPv4SMTPSSL(smtplib.SMTP_SSL):
+    """SMTP_SSL client that connects over IPv4 while preserving TLS SNI/cert hostname."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        server_hostname: str,
+        context: ssl.SSLContext | None = None,
+        timeout: float = 15.0,
+    ):
+        self._server_hostname = server_hostname
+        ipv4_host = _resolve_ipv4(host, port)
+        super().__init__(ipv4_host, port, context=context, timeout=timeout)
+
+    def _get_socket(self, host, port, timeout):
+        sock = socket.create_connection((host, port), timeout)
+        return self.context.wrap_socket(sock, server_hostname=self._server_hostname)
+
+
+class _IPv4IMAP4SSL(imaplib.IMAP4_SSL):
+    """IMAP4_SSL client that connects over IPv4 while preserving TLS SNI/cert hostname."""
+
+    def __init__(self, host: str, port: int = imaplib.IMAP4_SSL_PORT, timeout: float = 15.0):
+        self._server_hostname = host
+        self._timeout = timeout
+        ipv4_host = _resolve_ipv4(host, port)
+        super().__init__(ipv4_host, port)
+
+    def _create_socket(self, timeout=None):
+        eff_timeout = self._timeout if timeout is None else timeout
+        sock = socket.create_connection((self.host, self.port), eff_timeout)
+        ctx = ssl.create_default_context()
+        return ctx.wrap_socket(sock, server_hostname=self._server_hostname)
 
 
 def _fetch_live_property_image(property_key: str, page_url: str) -> str | None:
@@ -433,16 +483,25 @@ def send_advisor_handoff_email(
             filename=image_filename or "customer-upload.jpg",
         )
 
+    tls_context = ssl.create_default_context()
+
     try:
         if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+            with _IPv4SMTPSSL(
+                smtp_host,
+                smtp_port,
+                server_hostname=smtp_host,
+                context=tls_context,
+                timeout=15.0,
+            ) as server:
                 server.ehlo()
                 server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
         else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            ipv4_host = _resolve_ipv4(smtp_host, smtp_port)
+            with smtplib.SMTP(ipv4_host, smtp_port, timeout=15) as server:
                 server.ehlo()
-                server.starttls()
+                server.starttls(context=tls_context)
                 server.ehlo()
                 server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
@@ -600,7 +659,7 @@ def poll_gmail_replies_once() -> int:
 
         processed = 0
         try:
-            with imaplib.IMAP4_SSL(imap_host) as mail:
+            with _IPv4IMAP4SSL(imap_host, timeout=15.0) as mail:
                 mail.login(smtp_user, smtp_pass)
                 mail.select('"[Gmail]/All Mail"')
                 status, data = mail.search(None, '(UNSEEN SUBJECT "Annuva Chat #")')
