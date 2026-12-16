@@ -1,16 +1,16 @@
 import asyncio
+import base64
 from datetime import datetime
 from email import message_from_bytes
 from email.header import decode_header
 from email.message import EmailMessage
 import html
 import imaplib
+import json
 import logging
 import os
 import re
 import smtplib
-import socket
-import ssl
 import threading
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
@@ -74,52 +74,22 @@ _EXCLUDED_IMG_TOKENS = (
 )
 
 
-def _resolve_ipv4(host: str, port: int) -> str:
-    infos = socket.getaddrinfo(
-        host,
-        port,
-        family=socket.AF_INET,
-        type=socket.SOCK_STREAM,
+def _post_to_gmail_bridge(payload: dict) -> dict:
+    bridge_url = os.getenv("GMAIL_BRIDGE_URL", "").strip()
+    bridge_secret = os.getenv("GMAIL_BRIDGE_SECRET", "").strip()
+    body = json.dumps({**payload, "secret": bridge_secret}).encode("utf-8")
+    req = Request(
+        bridge_url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    if not infos:
-        raise OSError(f"No IPv4 address resolved for {host}:{port}")
-    return infos[0][4][0]
-
-
-class _IPv4SMTPSSL(smtplib.SMTP_SSL):
-    """SMTP_SSL client that connects over IPv4 while preserving TLS SNI/cert hostname."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        server_hostname: str,
-        context: ssl.SSLContext | None = None,
-        timeout: float = 15.0,
-    ):
-        self._server_hostname = server_hostname
-        ipv4_host = _resolve_ipv4(host, port)
-        super().__init__(ipv4_host, port, context=context, timeout=timeout)
-
-    def _get_socket(self, host, port, timeout):
-        sock = socket.create_connection((host, port), timeout)
-        return self.context.wrap_socket(sock, server_hostname=self._server_hostname)
-
-
-class _IPv4IMAP4SSL(imaplib.IMAP4_SSL):
-    """IMAP4_SSL client that connects over IPv4 while preserving TLS SNI/cert hostname."""
-
-    def __init__(self, host: str, port: int = imaplib.IMAP4_SSL_PORT, timeout: float = 15.0):
-        self._server_hostname = host
-        self._timeout = timeout
-        ipv4_host = _resolve_ipv4(host, port)
-        super().__init__(ipv4_host, port)
-
-    def _create_socket(self, timeout=None):
-        eff_timeout = self._timeout if timeout is None else timeout
-        sock = socket.create_connection((self.host, self.port), eff_timeout)
-        ctx = ssl.create_default_context()
-        return ctx.wrap_socket(sock, server_hostname=self._server_hostname)
+    with urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    data = json.loads(raw)
+    if not data.get("ok"):
+        raise RuntimeError(f"Gmail bridge error: {data.get('error', 'unknown')}")
+    return data
 
 
 def _fetch_live_property_image(property_key: str, page_url: str) -> str | None:
@@ -136,7 +106,6 @@ def _fetch_live_property_image(property_key: str, page_url: str) -> str | None:
         with urlopen(req, timeout=5) as resp:
             page_html = resp.read().decode("utf-8", errors="ignore")
 
-        # 1. Prefer og:image meta tag if it points to wp-content/uploads
         og_match = re.search(
             r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
             page_html,
@@ -155,7 +124,6 @@ def _fetch_live_property_image(property_key: str, page_url: str) -> str | None:
                     _LIVE_IMAGE_CACHE[property_key] = og_url
                 return og_url
 
-        # 2. Otherwise pick the first clean gallery/feature image from wp-content/uploads
         raw_urls = re.findall(
             r'["\'](https?://[^"\']*annuvahomes\.com/wp-content/uploads/[^"\']+\.(?:jpg|jpeg|png|webp))["\']',
             page_html,
@@ -226,14 +194,14 @@ def is_within_office_hours(now_dt: datetime | None = None) -> bool:
         tz = ZoneInfo("UTC")
 
     current = now_dt.astimezone(tz) if now_dt else datetime.now(tz)
-    weekday = current.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    weekday = current.weekday()
     hour_float = current.hour + (current.minute / 60.0)
 
-    if weekday <= 4:  # Mon - Fri: 8:00 AM - 6:00 PM
+    if weekday <= 4:
         start_h = float(os.getenv("OFFICE_WEEKDAY_START", "8.0"))
         end_h = float(os.getenv("OFFICE_WEEKDAY_END", "18.0"))
         return start_h <= hour_float < end_h
-    if weekday == 5:  # Sat: 9:00 AM - 4:00 PM
+    if weekday == 5:
         start_h = float(os.getenv("OFFICE_SAT_START", "9.0"))
         end_h = float(os.getenv("OFFICE_SAT_END", "16.0"))
         return start_h <= hour_float < end_h
@@ -301,16 +269,17 @@ def send_advisor_handoff_email(
     image_mime: str | None = None,
     after_hours_note: bool = False,
 ) -> bool:
-    """Send initial handoff, follow-up message, or after-hours forward (with optional image attachment)."""
+    """Send initial handoff, follow-up message, or after-hours forward via HTTPS Gmail bridge or SMTP."""
+    bridge_url = os.getenv("GMAIL_BRIDGE_URL", "").strip()
     smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
     smtp_port = int(os.getenv("SMTP_PORT", "465"))
     smtp_user = os.getenv("SMTP_USER", "").strip()
     smtp_pass = os.getenv("SMTP_PASS", "").strip()
     from_email = os.getenv("SMTP_FROM", "").strip() or smtp_user
 
-    if not smtp_user or not smtp_pass:
+    if not bridge_url and (not smtp_user or not smtp_pass):
         logger.warning(
-            "Gmail SMTP credentials missing; skipped sending email for session %s",
+            "Email transport missing; skipped sending email for session %s",
             call.id,
         )
         return False
@@ -459,6 +428,37 @@ def send_advisor_handoff_email(
         </div>
         """
 
+    if bridge_url:
+        try:
+            payload: dict = {
+                "action": "send",
+                "to": recipient,
+                "reply_to": smtp_user,
+                "sender_name": "Annuva Homes Front Desk",
+                "subject": subject,
+                "plain_body": plain_body,
+                "html_body": html_body,
+            }
+            if image_bytes:
+                payload["image_base64"] = base64.b64encode(image_bytes).decode("ascii")
+                payload["image_mime"] = image_mime or "image/jpeg"
+                payload["image_filename"] = image_filename or "customer-upload.jpg"
+
+            _post_to_gmail_bridge(payload)
+            logger.info(
+                "Sent Gmail HTTPS bridge %s email to %s for session %s (attached_image=%s)",
+                "after-hours"
+                if after_hours_note
+                else ("initial handoff" if is_initial_handoff else "follow-up"),
+                recipient,
+                call.id,
+                bool(image_bytes),
+            )
+            return True
+        except Exception as exc:
+            logger.error("Gmail HTTPS bridge send failed for session %s: %s", call.id, exc)
+            return False
+
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = from_email
@@ -483,25 +483,16 @@ def send_advisor_handoff_email(
             filename=image_filename or "customer-upload.jpg",
         )
 
-    tls_context = ssl.create_default_context()
-
     try:
         if smtp_port == 465:
-            with _IPv4SMTPSSL(
-                smtp_host,
-                smtp_port,
-                server_hostname=smtp_host,
-                context=tls_context,
-                timeout=15.0,
-            ) as server:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
                 server.ehlo()
                 server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
         else:
-            ipv4_host = _resolve_ipv4(smtp_host, smtp_port)
-            with smtplib.SMTP(ipv4_host, smtp_port, timeout=15) as server:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
                 server.ehlo()
-                server.starttls(context=tls_context)
+                server.starttls()
                 server.ehlo()
                 server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
@@ -564,8 +555,8 @@ def _is_outbound_gateway_email(email_msg, plain_body: str) -> bool:
 def _extract_session_id_from_email(email_msg, subject: str) -> str | None:
     for candidate in (
         subject,
-        str(email_msg.get("In-Reply-To") or ""),
-        str(email_msg.get("References") or ""),
+        str(email_msg.get("In-Reply-To") or "") if email_msg else "",
+        str(email_msg.get("References") or "") if email_msg else "",
     ):
         match = re.search(r"(sess_[a-zA-Z0-9]+)", candidate)
         if match:
@@ -651,6 +642,29 @@ def poll_gmail_replies_once() -> int:
         return 0
 
     try:
+        bridge_url = os.getenv("GMAIL_BRIDGE_URL", "").strip()
+        if bridge_url:
+            processed = 0
+            try:
+                data = _post_to_gmail_bridge({"action": "poll"})
+                for item in data.get("replies", []):
+                    subject = item.get("subject", "")
+                    from_addr = item.get("from", "")
+                    plain_body = item.get("plain_body", "")
+                    session_id = _extract_session_id_from_email(None, subject)
+                    if not session_id:
+                        continue
+                    if _inject_email_reply_into_session(session_id, plain_body):
+                        processed += 1
+                        logger.info(
+                            "Injected Gmail bridge reply from %s into session %s",
+                            from_addr,
+                            session_id,
+                        )
+            except Exception as exc:
+                logger.error("Gmail HTTPS bridge poll error: %s", exc)
+            return processed
+
         imap_host = os.getenv("IMAP_HOST", "imap.gmail.com").strip()
         smtp_user = os.getenv("SMTP_USER", "").strip()
         smtp_pass = os.getenv("SMTP_PASS", "").strip()
@@ -659,7 +673,7 @@ def poll_gmail_replies_once() -> int:
 
         processed = 0
         try:
-            with _IPv4IMAP4SSL(imap_host, timeout=15.0) as mail:
+            with imaplib.IMAP4_SSL(imap_host) as mail:
                 mail.login(smtp_user, smtp_pass)
                 mail.select('"[Gmail]/All Mail"')
                 status, data = mail.search(None, '(UNSEEN SUBJECT "Annuva Chat #")')
@@ -676,7 +690,6 @@ def poll_gmail_replies_once() -> int:
                     from_addr = _decode_mime_header(email_msg.get("From", ""))
                     plain_body = _extract_plain_text(email_msg)
 
-                    # Skip only outbound messages generated by this gateway
                     if _is_outbound_gateway_email(email_msg, plain_body):
                         mail.store(num, "+FLAGS", "\\Seen")
                         continue
@@ -702,8 +715,8 @@ def poll_gmail_replies_once() -> int:
 
 
 async def run_gmail_reply_poller() -> None:
-    """Fast background loop checking Gmail for advisor replies every 2 seconds."""
-    interval = max(1, int(os.getenv("IMAP_POLL_SECONDS", "2")))
+    """Fast background loop checking Gmail for advisor replies."""
+    interval = max(2, int(os.getenv("IMAP_POLL_SECONDS", "4")))
     while True:
         await asyncio.to_thread(poll_gmail_replies_once)
         await asyncio.sleep(interval)
