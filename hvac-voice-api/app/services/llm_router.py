@@ -6,6 +6,15 @@ import httpx
 logger = logging.getLogger("uvicorn.error")
 
 
+def _format_exc(exc: Exception) -> str:
+    detail = repr(exc)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        body = (exc.response.text or "").strip().replace("\n", " ")[:300]
+        if body:
+            detail = f"{detail} | response={body}"
+    return detail
+
+
 async def _call_gemini(
     messages: list[dict[str, str]],
     image_bytes: bytes | None = None,
@@ -60,7 +69,7 @@ async def _call_gemini(
             text = "".join(p.get("text", "") for p in parts).strip()
             return text or None
     except Exception as exc:
-        logger.warning("Gemini API fallback triggered: %s", exc)
+        logger.warning("Gemini API fallback triggered: %s", _format_exc(exc))
         return None
 
 
@@ -69,7 +78,7 @@ async def _call_groq(messages: list[dict[str, str]]) -> str | None:
     if not api_key:
         return None
 
-    model = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant").strip()
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
@@ -90,7 +99,7 @@ async def _call_groq(messages: list[dict[str, str]]) -> str | None:
                 return None
             return (choices[0].get("message", {}).get("content") or "").strip() or None
     except Exception as exc:
-        logger.warning("Groq API fallback triggered: %s", exc)
+        logger.warning("Groq API fallback triggered: %s", _format_exc(exc))
         return None
 
 
@@ -125,7 +134,7 @@ async def _call_ollama(
             resp.raise_for_status()
             return (resp.json().get("message", {}).get("content") or "").strip() or None
     except Exception as exc:
-        logger.warning("Ollama fallback triggered: %s", exc)
+        logger.warning("Ollama fallback triggered: %s", _format_exc(exc))
         return None
 
 
@@ -134,7 +143,7 @@ async def generate_ai_reply(
     image_bytes: bytes | None = None,
     image_mime: str = "image/jpeg",
 ) -> str | None:
-    """Try free cloud providers (Gemini -> Groq) then local Ollama."""
+    """Try configured cloud/local providers in order."""
     order = [
         p.strip().lower()
         for p in os.getenv("LLM_PROVIDER_ORDER", "gemini,groq,ollama").split(",")
